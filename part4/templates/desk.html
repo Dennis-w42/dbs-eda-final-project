@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AH Learning Center{% if view == 'desk' %} · Editorial desk{% endif %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='desk.css') }}">
+</head>
+<body>
+<header class="top">
+  <div class="wrap top-inner">
+    <a href="{{ url_for('desk') }}" class="brand"><span class="brand-mark">AH</span><span>Learning Center</span></a>
+    <nav aria-label="Main">
+      {% if view != 'feed' %}<a href="{{ url_for('learning_center') }}">Published content</a>{% endif %}
+      {% if view == 'feed' %}<a href="{{ url_for('desk') }}">Editorial desk</a>{% endif %}
+      {% if role %}
+        <form action="{{ url_for('logout') }}" method="post" class="account">
+          <input type="hidden" name="csrf" value="{{ csrf_token }}">
+          <span class="role-name">{{ role|capitalize }}</span>
+          <button class="text-button">Sign out</button>
+        </form>
+      {% endif %}
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  {% for category, message in get_flashed_messages(with_categories=true) %}
+    <p class="notice {{ category }}" role="{{ 'alert' if category == 'error' else 'status' }}">{{ message }}</p>
+  {% endfor %}
+  {% if view == 'login' %}
+    <section class="hero"><h1>Editorial sign-in</h1><p>Find source evidence, review requests, or maintain the article source.</p></section>
+    <section class="card login">
+      {% if demo %}<p class="soft note">Local demo access. Choose a role and enter <strong>preview</strong>.</p>{% endif %}
+      <form action="{{ url_for('login') }}" method="post" class="stack">
+        <input type="hidden" name="csrf" value="{{ csrf_token }}">
+        <div class="stack-field"><label for="login-role">Role</label><select id="login-role" name="role" required><option value="editor">Editor</option><option value="reviewer">Reviewer</option><option value="steward">Data steward</option></select></div>
+        <label>Password<input type="password" name="password" autocomplete="current-password" required></label>
+        <button class="primary">Sign in</button>
+      </form>
+    </section>
+  {% elif view == 'feed' %}
+    <section class="hero"><h1>Published educational content</h1><p>Type 2 diabetes article excerpts reviewed for the AH Learning Center.</p></section>
+    <section class="feed">
+      {% for item in history %}
+        <article class="card excerpt">
+          <h2>{{ item.section }}</h2>
+          <p>{{ item.passage_text }}</p>
+          <a href="{{ item.source_url }}">Read the original NIDDK article</a>
+          <p class="small">Model v{{ item.model_id }} · {{ item.source_label }} · Source lines {{ item.line_start }}–{{ item.line_end }}</p>
+        </article>
+      {% else %}<p class="empty">No educational excerpts have been published.</p>{% endfor %}
+    </section>
+  {% else %}
+    <section class="hero">
+      <div><h1>Editorial desk</h1><p>NIDDK evidence for the AH educational content library.</p></div>
+      <div class="model-badge">{% if active %}<span>Active model</span><strong>v{{ active.model_id }} · {{ active.algorithm }}</strong>{% else %}No active model{% endif %}</div>
+    </section>
+    {% if role == 'steward' %}
+    <section class="card" id="source">
+      <div class="section-heading"><div><h2>Article source</h2><p>Load a curated NIDDK text snapshot. Changed content triggers retraining.</p></div></div>
+      <form method="post" action="{{ url_for('update_source') }}" enctype="multipart/form-data" class="upload">
+        <input type="hidden" name="csrf" value="{{ csrf_token }}">
+        <input type="file" name="source" aria-label="Curated article text" accept=".txt,text/plain" required>
+        <button class="primary">Refresh source</button>
+      </form>
+      <h3>Model versions</h3>
+      {% if versions %}
+      <div class="table-scroll"><table>
+        <thead><tr><th>Version</th><th>Source</th><th>Fingerprint</th><th>Passages</th><th>Status</th></tr></thead>
+        <tbody>{% for v in versions %}
+          <tr><td>v{{ v.model_id }}</td><td>{{ v.source_label }}</td><td><code title="{{ v.source_sha256 }}">{{ v.source_sha256[:12] }}</code></td><td>{{ v.passage_count }}</td><td><span class="status {{ 'published' if v.active else 'archived' }}">{{ 'Active' if v.active else 'Archived' }}</span></td></tr>
+        {% endfor %}</tbody>
+      </table></div>
+      {% else %}<p class="empty">No source versions have been activated.</p>{% endif %}
+    </section>
+    {% endif %}
+    {% if role != 'steward' %}
+    <section class="card" id="search">
+      <div class="section-heading"><div><h2>Search article evidence</h2><p>Enter a topic and choose a relevant passage for review.</p></div></div>
+      <form method="get" action="{{ url_for('desk') }}" class="search">
+        <input type="search" name="q" aria-label="Topic query" value="{{ query }}" maxlength="160" required placeholder="e.g. family history or physical activity">
+        <button class="primary">Search</button>
+      </form>
+      {% if matches %}
+        <div class="results">
+        {% for hit in matches %}
+          <article class="result">
+            <div class="result-head"><h3>{{ hit.section }}</h3><span class="score">{{ '%.3f'|format(hit.score) }} similarity</span></div>
+            <p>{{ hit.text }}</p>
+            <div class="result-footer">
+              <a href="{{ model.source_url }}">Original NIDDK article · snapshot lines {{ hit.line_start }}–{{ hit.line_end }}</a>
+              {% if role == 'editor' %}<form method="post" action="{{ url_for('submit_request') }}">
+                <input type="hidden" name="csrf" value="{{ csrf_token }}">
+                <input type="hidden" name="query" value="{{ query }}">
+                <input type="hidden" name="model_sha" value="{{ model.source_sha256 }}">
+                <input type="hidden" name="result" value="{{ loop.index0 }}">
+                <input type="hidden" name="request_key" value="{{ submit_nonce }}-{{ loop.index0 }}">
+                <button class="secondary">Request review</button>
+              </form>{% endif %}
+            </div>
+          </article>
+        {% endfor %}
+        </div>
+      {% elif query and model %}<p class="empty">No passages matched. Try words used in the article.</p>
+      {% elif not active %}<p class="empty">Activate an article source to search.</p>{% endif %}
+    </section>
+    {% endif %}
+    <section class="card" id="review">
+      <div class="section-heading"><div><h2>Editorial review</h2><p>Requests and human decisions recorded in the operational data store.</p></div></div>
+      <nav class="filters" aria-label="Request status">
+        {% for filter in filters %}
+          <a href="{{ url_for('desk', status=filter, _anchor='review') }}"{% if filter == status %} aria-current="true"{% endif %}>{{ filter|capitalize }}</a>
+        {% endfor %}
+      </nav>
+      <div class="history">
+      {% for item in history %}
+        <article class="request">
+          <div class="result-head"><h3>#{{ item.request_id }} · {{ item.query }}</h3><span class="status {{ item.status }}">{{ item.status|capitalize }}</span></div>
+          <p>{{ item.passage_text }}</p>
+          <p class="small">{{ item.section }} · Model v{{ item.model_id }} · Source lines {{ item.line_start }}–{{ item.line_end }} · Requested by {{ item.requester }}</p>
+          {% if item.reviewer %}<p class="review-note">{{ item.reviewer|capitalize }} · {{ item.review_note }}</p>{% endif %}
+          {% if item.status == 'pending' and role == 'reviewer' %}
+            {% set stale = not active or active.source_sha256 != item.source_sha256 %}
+            {% if stale %}<p class="warning">The active source changed after this request. Reject it so the editor can submit current evidence.</p>{% endif %}
+            <form action="{{ url_for('decide', request_id=item.request_id) }}" method="post" class="decision">
+              <input type="hidden" name="csrf" value="{{ csrf_token }}">
+              <label>Review note<input name="note" required maxlength="500" placeholder="Record why you are publishing or rejecting"></label>
+              <div><button class="primary" name="decision" value="published"{% if stale %} disabled{% endif %}>Publish</button> <button class="secondary" name="decision" value="rejected">Reject</button></div>
+            </form>
+          {% endif %}
+        </article>
+      {% else %}<p class="empty">No requests match this view.</p>{% endfor %}
+      </div>
+    </section>
+  {% endif %}
+</main>
+</body>
+</html>

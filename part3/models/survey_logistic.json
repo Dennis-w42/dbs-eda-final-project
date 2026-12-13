@@ -1,0 +1,43 @@
+{
+  "model": "L2 logistic regression",
+  "features": [
+    "intercept",
+    "age_in_decades_minus_5",
+    "high_bp_yes",
+    "high_bp_unknown",
+    "high_cholesterol_yes",
+    "high_cholesterol_unknown"
+  ],
+  "coefficients": [
+    -3.2431143021676863,
+    0.2542592604820693,
+    1.211446434603165,
+    0.04357799878278996,
+    0.9968518904706984,
+    0.255968868911975
+  ],
+  "penalty": 0.001,
+  "intercept_penalized": false,
+  "training_strata": [
+    173,
+    174,
+    175,
+    176,
+    177,
+    178,
+    179,
+    181,
+    182,
+    184,
+    186
+  ],
+  "test_strata": [
+    180,
+    183,
+    185,
+    187
+  ],
+  "target": "DIQ010 1 vs 2 among adults aged 20+ with definitive responses",
+  "link": "p = 1 / (1 + exp(-X beta))",
+  "scope": "Survey methods and aggregate planning research only"
+}
