@@ -1,0 +1,47 @@
+name: Publish browsable DBS source
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/expand-dbs-source.yml
+permissions:
+  contents: write
+jobs:
+  expand-source:
+    if: github.repository == 'Dennis-w42/dbs-eda-final-project'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: main
+      - name: Verify and expand the approved archive
+        shell: bash
+        run: |
+          echo 'ae68f4c47c125f471bab1a3074cba7752929d0ab056978f5e0ac786f36880b92  dbs-eda-source.zip' | sha256sum -c -
+          python3 - <<'PY'
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
+
+          root_files = {".gitignore", "README.md", "requirements.txt"}
+          parts = {"part1", "part2", "part3", "part4"}
+          with ZipFile("dbs-eda-source.zip") as archive:
+              members = [item for item in archive.infolist() if not item.is_dir()]
+              assert len(members) == 45
+              for item in members:
+                  path = PurePosixPath(item.filename)
+                  assert not path.is_absolute() and ".." not in path.parts
+                  assert (len(path.parts) == 1 and path.name in root_files) or (
+                      len(path.parts) > 1 and path.parts[0] in parts
+                  )
+                  target = Path(*path.parts)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(archive.read(item))
+          PY
+      - name: Commit expanded source to the project repository
+        shell: bash
+        run: |
+          git add -- .gitignore README.md requirements.txt part1 part2 part3 part4
+          git rm -- dbs-eda-source.zip
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Publish Parts I–IV as browsable source files'
+          git push origin HEAD:main
