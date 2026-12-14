@@ -1,6 +1,6 @@
 {
   "snapshot_accessed_at_utc": "2026-11-18T08:59:29+00:00",
-  "scope": "Local prototype, no cloud upload or clinical insight generation",
+  "scope": "Inventory of the local source and derived assets at acquisition. For the separately verified Google Drive subset and verification time, see drive_receipt.json. This inventory contains no clinical estimates.",
   "assets": [
     {
       "asset_id": "BPQ_L_structured-original",

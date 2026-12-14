@@ -1,4 +1,4 @@
--- NYU Database Systems Project Part III
+-- NYU Database Systems Project Part III | Tianyou Wang and Zhenchao Chai
 -- Install once in an empty PostgreSQL 15 database with permission to create btree_gist.
 -- Source locations in the catalog identify the original data lake. All rows load inline.
 BEGIN;

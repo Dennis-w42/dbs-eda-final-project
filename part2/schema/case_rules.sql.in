@@ -1,0 +1,491 @@
+-- Part I names the outer policy attributes and leaves the PMR D group opaque.
+CREATE FUNCTION valid_policy_fields(kind text, fields jsonb) RETURNS boolean
+LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog AS $$
+DECLARE
+    item record;
+    expected_type text;
+    date_text text;
+BEGIN
+    IF fields IS NULL THEN RETURN true; END IF;
+    IF jsonb_typeof(fields) <> 'object' THEN RETURN false; END IF;
+    FOR item IN SELECT key, value FROM jsonb_each(fields) LOOP
+        IF kind = 'LIFE' THEN
+            CASE
+                WHEN item.key IN ('investment_code','declared_source_code','billing_code',
+                                  'legal_last_name','legal_first_name','legal_middle_initial',
+                                  'legal_name_change_reason','mortality') THEN expected_type := 'string';
+                WHEN item.key IN ('interest_type','principal','interest_rate','accrued_interest','cash_value')
+                    THEN expected_type := 'number';
+                WHEN item.key IN ('paid_to_date','last_activity_date') THEN expected_type := 'date';
+                WHEN item.key = 'pmr_d_fields' THEN expected_type := 'object';
+                ELSE RETURN false;
+            END CASE;
+        ELSIF kind = 'FLEX' AND item.key = 'transit_one_flag' THEN
+            expected_type := 'boolean';
+        ELSE
+            RETURN false;
+        END IF;
+        IF expected_type = 'date' THEN
+            date_text := item.value #>> '{}';
+            IF jsonb_typeof(item.value) <> 'string' OR date_text !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+                THEN RETURN false; END IF;
+            -- Numeric ISO components are independent of session DateStyle.
+            PERFORM make_date(substr(date_text,1,4)::int, substr(date_text,6,2)::int, substr(date_text,9,2)::int);
+        ELSIF jsonb_typeof(item.value) <> expected_type THEN
+            RETURN false;
+        END IF;
+    END LOOP;
+    RETURN true;
+EXCEPTION WHEN datetime_field_overflow THEN
+    RETURN false;
+END $$;
+ALTER TABLE policy_extension ADD CONSTRAINT policy_detail_fields
+    CHECK (valid_policy_fields(policy_type, product_specific_fields));
+
+-- Reconciliation can redirect an alias to its surviving account while preserving its evidence.
+CREATE FUNCTION protect_source_evidence() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        IF (OLD.alias_id, OLD.source_system, OLD.source_record_id, OLD.original_payload)
+            IS NOT DISTINCT FROM (NEW.alias_id, NEW.source_system, NEW.source_record_id, NEW.original_payload)
+        THEN RETURN NEW; END IF;
+    END IF;
+    RAISE EXCEPTION 'Preserve each original source record and its identity'
+        USING ERRCODE = '23514', CONSTRAINT = 'alias_evidence_retained';
+END $$;
+CREATE TRIGGER alias_preserve_row BEFORE UPDATE OR DELETE ON account_alias
+FOR EACH ROW EXECUTE FUNCTION protect_source_evidence();
+CREATE TRIGGER alias_preserve_rows BEFORE TRUNCATE ON account_alias
+FOR EACH STATEMENT EXECUTE FUNCTION protect_source_evidence();
+
+-- A stable event key belongs to one fetch; a retry of the same event is idempotent.
+CREATE FUNCTION record_asset_capture(fetch_key text, source_asset_id bigint, digest text,
+                                     fetched_at timestamptz, fetched_uri text) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, insurance_eda AS $$
+DECLARE
+    version_id bigint;
+BEGIN
+    SELECT asset_version_id INTO version_id FROM asset_version
+    WHERE asset_id = source_asset_id AND sha256 = digest;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Register the observed content version of asset % before its capture', source_asset_id
+            USING ERRCODE = '23503', CONSTRAINT = 'capture_version_digest_fk';
+    END IF;
+    INSERT INTO asset_capture(event_key, asset_version_id, observed_sha256, captured_at, source_uri)
+    VALUES (fetch_key, version_id, digest, fetched_at, fetched_uri)
+    ON CONFLICT (event_key) DO NOTHING;
+    IF NOT EXISTS (SELECT FROM asset_capture WHERE event_key=fetch_key AND asset_version_id=version_id
+                   AND observed_sha256=digest AND captured_at=fetched_at AND source_uri=fetched_uri) THEN
+        RAISE EXCEPTION 'Capture key % already identifies a different acquisition', fetch_key
+            USING ERRCODE = '23514', CONSTRAINT = 'capture_event_identity';
+    END IF;
+END $$;
+CREATE FUNCTION keep_capture_history() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    RAISE EXCEPTION 'Recorded fetch events are append-only'
+        USING ERRCODE = '23514', CONSTRAINT = 'capture_history_retained';
+END $$;
+CREATE TRIGGER capture_preserve_row BEFORE UPDATE OR DELETE ON asset_capture
+FOR EACH ROW EXECUTE FUNCTION keep_capture_history();
+CREATE TRIGGER capture_preserve_rows BEFORE TRUNCATE ON asset_capture
+FOR EACH STATEMENT EXECUTE FUNCTION keep_capture_history();
+
+-- Generator input. These rules are included in the standalone 01_schema.sql.
+-- R031/R032. Copy the license owner and period so foreign keys can enforce both
+-- parent relationships and PostgreSQL can recheck authorizations when a license changes.
+CREATE FUNCTION set_authorization_scope() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, insurance_eda AS $$
+BEGIN
+    SELECT l.associate_id, l.valid_period INTO NEW.associate_id, NEW.license_period
+    FROM license l WHERE l.license_id = NEW.license_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'License % does not exist', NEW.license_id
+            USING ERRCODE = '23503', CONSTRAINT = 'authorization_license_fk';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER authorization_scope BEFORE INSERT OR UPDATE OF license_id ON license_writing
+FOR EACH ROW EXECUTE FUNCTION set_authorization_scope();
+
+-- R033/R034. A change of contractual upline gets a new version and key.
+CREATE FUNCTION preserve_manager_version() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, insurance_eda AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        SELECT w.associate_id INTO NEW.associate_id FROM writing_number w
+        WHERE w.writing_number_id = NEW.writing_number_id;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Writing number % does not exist', NEW.writing_number_id
+                USING ERRCODE = '23503', CONSTRAINT = 'manager_version_writer_fk';
+        END IF;
+    ELSIF (NEW.manager_contract_id, NEW.writing_number_id, NEW.associate_id, NEW.sit_code,
+           NEW.effective_start, NEW.parent_manager_contract_id, NEW.level_code)
+          IS DISTINCT FROM
+          (OLD.manager_contract_id, OLD.writing_number_id, OLD.associate_id, OLD.sit_code,
+           OLD.effective_start, OLD.parent_manager_contract_id, OLD.level_code) THEN
+        RAISE EXCEPTION 'Close manager contract % and insert its successor to change the arrangement',
+                        OLD.manager_contract_id
+            USING ERRCODE = '23514', CONSTRAINT = 'manager_version_history';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER manager_version_history BEFORE INSERT OR UPDATE ON manager_contract
+FOR EACH ROW EXECUTE FUNCTION preserve_manager_version();
+
+-- Depth 0 identifies the selling version, depth 1 its direct manager.
+CREATE FUNCTION manager_upline_at(p_writing_number_id bigint, p_sit_code text, p_transaction_date date)
+RETURNS TABLE(depth integer, manager_contract_id bigint, writing_number_id bigint, sit_code text,
+              associate_id bigint, effective_start date, effective_end date)
+LANGUAGE sql STABLE STRICT SET search_path = pg_catalog, insurance_eda AS $$
+    WITH RECURSIVE chain(depth, id, parent_id) AS (
+        SELECT 0, m.manager_contract_id, m.parent_manager_contract_id
+        FROM manager_contract m
+        WHERE m.writing_number_id = p_writing_number_id AND m.sit_code = p_sit_code
+          AND daterange(m.effective_start, m.effective_end, '[)') @> p_transaction_date
+        UNION ALL
+        SELECT c.depth + 1, m.manager_contract_id, m.parent_manager_contract_id
+        FROM chain c JOIN manager_contract m ON m.manager_contract_id = c.parent_id
+        WHERE daterange(m.effective_start, m.effective_end, '[)') @> p_transaction_date
+    ) CYCLE id SET is_cycle USING path
+    SELECT c.depth, m.manager_contract_id, m.writing_number_id, m.sit_code,
+           m.associate_id, m.effective_start, m.effective_end
+    FROM chain c JOIN manager_contract m ON m.manager_contract_id = c.id
+    WHERE NOT c.is_cycle ORDER BY c.depth
+$$;
+
+-- R076. The caller supplies only the optional configuration ID. The copied
+-- destination lets two foreign keys protect both this write and later parent edits.
+CREATE FUNCTION set_invoice_configuration_destination() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, insurance_eda AS $$
+BEGIN
+    NEW.configuration_destination_id := NULL;
+    IF NEW.account_billing_id IS NOT NULL THEN
+        SELECT billing_account_id INTO NEW.configuration_destination_id
+        FROM account_billing WHERE account_billing_id = NEW.account_billing_id;
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER invoice_configuration_destination
+BEFORE INSERT OR UPDATE OF account_billing_id, configuration_destination_id ON invoice_detail
+FOR EACH ROW EXECUTE FUNCTION set_invoice_configuration_destination();
+
+CREATE INDEX ix_invoice_detail_configuration ON invoice_detail(account_billing_id)
+WHERE account_billing_id IS NOT NULL;
+
+-- A14. Preserve display values and normalize each identity component separately.
+CREATE FUNCTION account_key_part(value text) RETURNS text
+LANGUAGE sql IMMUTABLE PARALLEL SAFE
+SET search_path = pg_catalog
+AS $$ SELECT lower(regexp_replace(coalesce(value, ''), '^[[:space:]]+|[[:space:]]+$', '', 'g')) $$;
+
+CREATE UNIQUE INDEX account_company_identity ON account (
+    company_id, account_key_part(account_name), account_key_part(account_name2),
+    account_key_part(location_address1), account_key_part(location_address2),
+    account_key_part(location_city), account_key_part(location_state), account_key_part(location_zip)
+);
+
+-- Keep recent closed episodes available even if an update tries to backdate the end.
+CREATE FUNCTION protect_membership_history() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, insurance_eda AS $$
+BEGIN
+    IF TG_OP = 'TRUNCATE' THEN
+        IF EXISTS (SELECT FROM account_member
+                   WHERE end_date IS NULL OR CURRENT_DATE < end_date + INTERVAL '13 months') THEN
+            RAISE EXCEPTION 'Membership history is still in its retention period'
+                USING ERRCODE = '23514', CONSTRAINT = 'membership_retention';
+        END IF;
+        RETURN NULL;
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        IF OLD.end_date IS NULL OR CURRENT_DATE < OLD.end_date + INTERVAL '13 months' THEN
+            RAISE EXCEPTION 'Close the episode and retain it for 13 calendar months before deletion'
+                USING ERRCODE = '23514', CONSTRAINT = 'membership_retention';
+        END IF;
+        RETURN OLD;
+    END IF;
+    IF OLD.end_date IS NULL AND
+       (NEW.membership_id, NEW.account_id, NEW.person_id, NEW.start_date) IS DISTINCT FROM
+       (OLD.membership_id, OLD.account_id, OLD.person_id, OLD.start_date) THEN
+        RAISE EXCEPTION 'Close the original employment episode and record a new episode for a new employer or period'
+            USING ERRCODE = '23514', CONSTRAINT = 'membership_retention';
+    END IF;
+    IF OLD.end_date IS NOT NULL AND CURRENT_DATE < OLD.end_date + INTERVAL '13 months'
+       AND NEW IS DISTINCT FROM OLD THEN
+        RAISE EXCEPTION 'Closed membership % is protected for 13 calendar months', OLD.membership_id
+            USING ERRCODE = '23514', CONSTRAINT = 'membership_retention';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER membership_history_rows BEFORE UPDATE OR DELETE ON account_member
+FOR EACH ROW EXECUTE FUNCTION protect_membership_history();
+CREATE TRIGGER membership_history_truncate BEFORE TRUNCATE ON account_member
+FOR EACH STATEMENT EXECUTE FUNCTION protect_membership_history();
+
+-- S6. Updating this row orders interdependent writes, including upstream changes.
+-- A real row update also generates a serialization failure for a stale fixed snapshot.
+INSERT INTO production_check_guard(singleton) VALUES (true);
+CREATE FUNCTION schedule_production_check() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, insurance_eda AS $$
+BEGIN
+    UPDATE production_check_guard SET singleton = true WHERE singleton;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Missing production validation guard'; END IF;
+    RETURN NULL;
+END $$;
+
+CREATE FUNCTION check_production_allocations() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, insurance_eda AS $$
+DECLARE
+    bad_id bigint;
+BEGIN
+    -- Each position has at most one parent. A component unreachable from a root has a cycle.
+    WITH RECURSIVE rooted(id) AS (
+        SELECT geo_position_id FROM geo_position WHERE parent_position_id IS NULL
+        UNION ALL
+        SELECT child.geo_position_id FROM geo_position child
+        JOIN rooted parent ON child.parent_position_id = parent.id
+    )
+    SELECT geo_position_id INTO bad_id FROM geo_position p
+    WHERE NOT EXISTS (SELECT FROM rooted r WHERE r.id = p.geo_position_id) LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'Geographic position % belongs to a cyclic hierarchy', bad_id
+            USING ERRCODE = '23514', CONSTRAINT = 'production_geo_acyclic';
+    END IF;
+
+    WITH RECURSIVE rooted(id) AS (
+        SELECT manager_contract_id FROM manager_contract WHERE parent_manager_contract_id IS NULL
+        UNION ALL
+        SELECT child.manager_contract_id FROM manager_contract child
+        JOIN rooted parent ON child.parent_manager_contract_id = parent.id
+    )
+    SELECT manager_contract_id INTO bad_id FROM manager_contract m
+    WHERE NOT EXISTS (SELECT FROM rooted r WHERE r.id = m.manager_contract_id) LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'Manager contract % belongs to a cyclic upline', bad_id
+            USING ERRCODE = '23514', CONSTRAINT = 'commission_upline_acyclic';
+    END IF;
+
+    -- A sale pins the seller version, and every child pins one parent version.
+    -- Therefore every day of a commission period inside the sale has the same chain.
+    SELECT child.manager_contract_id INTO bad_id
+    FROM manager_contract child JOIN manager_contract parent
+      ON parent.manager_contract_id = child.parent_manager_contract_id
+    WHERE NOT (daterange(child.effective_start, child.effective_end, '[)') <@
+               daterange(parent.effective_start, parent.effective_end, '[)'))
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'Manager contract % extends outside its parent version', bad_id
+            USING ERRCODE = '23514', CONSTRAINT = 'manager_parent_period';
+    END IF;
+
+    SELECT sale.premium_sale_id INTO bad_id
+    FROM premium_sale sale JOIN manager_contract seller
+      ON seller.manager_contract_id = sale.selling_manager_contract_id
+    WHERE NOT (daterange(sale.start_date, sale.end_date, '[)') <@
+               daterange(seller.effective_start, seller.effective_end, '[)'))
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'Premium sale % extends outside its selling contract version', bad_id
+            USING ERRCODE = '23514', CONSTRAINT = 'sale_manager_period';
+    END IF;
+
+    -- The transaction date is the first day of the sale, including historical bookings.
+    SELECT s.premium_sale_id INTO bad_id
+    FROM premium_sale s
+    JOIN manager_contract m ON m.manager_contract_id=s.selling_manager_contract_id
+    JOIN license_writing w USING (license_writing_id)
+    JOIN license l USING (license_id)
+    JOIN contract_premium pr ON pr.premium_id=s.premium_id
+    JOIN contract_benefit b USING (benefit_id)
+    JOIN product_plan plan USING (plan_id)
+    JOIN product_series series USING (series_id)
+    WHERE w.writing_number_id <> m.writing_number_id OR w.associate_id <> m.associate_id
+       OR l.issuing_state <> s.sale_state OR l.product_id <> series.product_id
+       OR NOT (daterange(w.start_date,w.end_date,'[)') @> s.start_date AND l.valid_period @> s.start_date)
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'Sale % needs the seller authorization for its product, state and transaction date', bad_id
+            USING ERRCODE = '23514', CONSTRAINT = 'sale_booking_authorized';
+    END IF;
+
+    -- Monetary commissions follow a seller's SitCode upline, independently of geography.
+    WITH RECURSIVE upline(allocation_id, manager_id) AS (
+        SELECT a.commission_allocation_id, s.selling_manager_contract_id
+        FROM commission_allocation a JOIN premium_sale s USING (premium_id)
+        WHERE daterange(a.period_start, a.period_end, '[)') <@ daterange(s.start_date, s.end_date, '[)')
+        UNION
+        SELECT u.allocation_id, m.parent_manager_contract_id
+        FROM upline u JOIN manager_contract m ON m.manager_contract_id = u.manager_id
+        WHERE m.parent_manager_contract_id IS NOT NULL
+    )
+    SELECT a.commission_allocation_id INTO bad_id FROM commission_allocation a
+    WHERE NOT EXISTS (SELECT FROM upline u WHERE u.allocation_id = a.commission_allocation_id
+                      AND u.manager_id = a.manager_contract_id) LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'Commission % requires an effective sale and a manager on its contractual upline', bad_id
+            USING ERRCODE = '23514', CONSTRAINT = 'commission_contractual_upline';
+    END IF;
+
+    SELECT c.production_credit_id INTO bad_id
+    FROM production_credit c
+    JOIN premium_sale s USING (premium_sale_id)
+    JOIN manager_contract m ON m.manager_contract_id = s.selling_manager_contract_id
+    JOIN writing_number w USING (writing_number_id)
+    JOIN associate_geo_assignment a ON a.geo_assignment_id = c.source_assignment_id
+    WHERE a.associate_id <> w.associate_id
+       OR NOT (daterange(c.period_start, c.period_end, '[)') <@ daterange(s.start_date, s.end_date, '[)'))
+       OR NOT (daterange(c.period_start, c.period_end, '[)') <@ daterange(a.start_date, a.end_date, '[)'))
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'Credit % requires its seller and an effective sale and assignment', bad_id
+            USING ERRCODE = '23514', CONSTRAINT = 'production_seller_period';
+    END IF;
+
+    -- Walk only positions effective for the whole reporting period.
+    WITH RECURSIVE eligible(credit_id, parent_id, position_id, period) AS (
+        SELECT c.production_credit_id, g.parent_position_id, g.geo_position_id,
+               daterange(c.period_start, c.period_end, '[)')
+        FROM production_credit c
+        JOIN associate_geo_assignment a ON a.geo_assignment_id = c.source_assignment_id
+        JOIN geo_position g ON g.geo_position_id = a.geo_position_id
+        WHERE daterange(c.period_start, c.period_end, '[)') <@ daterange(g.start_date, g.end_date, '[)')
+        UNION ALL
+        SELECT child.credit_id, parent.parent_position_id, parent.geo_position_id, child.period
+        FROM eligible child JOIN geo_position parent ON parent.geo_position_id = child.parent_id
+        WHERE child.period <@ daterange(parent.start_date, parent.end_date, '[)')
+    )
+    SELECT c.production_credit_id INTO bad_id FROM production_credit c
+    WHERE NOT EXISTS (SELECT FROM eligible e WHERE e.credit_id = c.production_credit_id
+                      AND e.position_id = c.geo_position_id) LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'Credit % requires its assigned position or an effective ancestor', bad_id
+            USING ERRCODE = '23514', CONSTRAINT = 'production_eligible_geography';
+    END IF;
+
+    SELECT c.premium_id INTO bad_id
+    FROM production_credit c JOIN geo_position g USING (geo_position_id)
+    GROUP BY c.premium_id, c.period_start, c.period_end, g.position_type
+    HAVING sum(c.percentage) <> 100 LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'Premium % has a geographic level/period split that does not total 100 percent', bad_id
+            USING ERRCODE = '23514', CONSTRAINT = 'production_level_total';
+    END IF;
+    RETURN NULL;
+END $$;
+
+CREATE CONSTRAINT TRIGGER production_allocations_valid
+AFTER UPDATE OF singleton ON production_check_guard DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION check_production_allocations();
+
+CREATE TRIGGER commission_allocation_changed AFTER INSERT OR UPDATE ON commission_allocation
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_production_check();
+CREATE TRIGGER production_credit_changed AFTER INSERT OR UPDATE OR DELETE ON production_credit
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_production_check();
+CREATE TRIGGER production_geography_changed AFTER INSERT OR UPDATE OF parent_position_id, position_type, start_date, end_date ON geo_position
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_production_check();
+CREATE TRIGGER production_assignment_changed AFTER UPDATE OF associate_id, geo_position_id, start_date, end_date ON associate_geo_assignment
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_production_check();
+CREATE TRIGGER production_sale_changed AFTER INSERT OR DELETE OR TRUNCATE OR UPDATE OF premium_id, selling_manager_contract_id, license_writing_id, sale_state, start_date, end_date ON premium_sale
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_production_check();
+CREATE TRIGGER production_contract_changed AFTER INSERT OR UPDATE OF writing_number_id, parent_manager_contract_id, effective_start, effective_end ON manager_contract
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_production_check();
+CREATE TRIGGER sale_scope_license AFTER UPDATE OF product_id, issuing_state, start_date, end_date, associate_id ON license
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_production_check();
+CREATE TRIGGER sale_scope_license_writing AFTER UPDATE OF license_id, writing_number_id, associate_id, start_date, end_date ON license_writing
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_production_check();
+CREATE TRIGGER sale_scope_product_series AFTER UPDATE OF product_id ON product_series
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_production_check();
+CREATE TRIGGER sale_scope_product_plan AFTER UPDATE OF series_id ON product_plan
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_production_check();
+CREATE TRIGGER sale_scope_contract_benefit AFTER UPDATE OF plan_id ON contract_benefit
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_production_check();
+CREATE TRIGGER sale_scope_contract_premium AFTER UPDATE OF benefit_id ON contract_premium
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_production_check();
+CREATE TRIGGER production_writer_changed AFTER UPDATE OF associate_id ON writing_number
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_production_check();
+
+-- R066, R070, R130 and R131. Check the final state after a multi-row change.
+-- A real update of the existing singleton orders concurrent decisions. The
+-- separate column keeps this check independent of the S6 split-total trigger.
+CREATE FUNCTION schedule_coverage_payout_check() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, insurance_eda AS $$
+BEGIN
+    UPDATE production_check_guard SET coverage_payout_revision = NOT coverage_payout_revision
+    WHERE singleton;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Missing insurance validation guard'; END IF;
+    RETURN NULL;
+END $$;
+
+CREATE FUNCTION keep_validation_guard() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, insurance_eda AS $$
+BEGIN
+    RAISE EXCEPTION 'The validation guard is required for deferred integrity checks'
+        USING ERRCODE = '23514', CONSTRAINT = 'required_validation_guard';
+END $$;
+CREATE TRIGGER guard_kept_on_delete BEFORE DELETE ON production_check_guard
+FOR EACH ROW EXECUTE FUNCTION keep_validation_guard();
+CREATE TRIGGER guard_kept_on_truncate BEFORE TRUNCATE ON production_check_guard
+FOR EACH STATEMENT EXECUTE FUNCTION keep_validation_guard();
+
+CREATE FUNCTION check_coverage_and_payouts() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, insurance_eda AS $$
+DECLARE
+    missing_parent_id bigint;
+    bad_payment record;
+BEGIN
+    SELECT c.contract_id INTO missing_parent_id FROM contract c
+    WHERE upper(btrim(c.status)) = 'COMPLETED'
+      AND NOT EXISTS (SELECT FROM contract_benefit b WHERE b.contract_id = c.contract_id)
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'R066: completed contract % requires a benefit', missing_parent_id
+            USING ERRCODE = '23514', CONSTRAINT = 'completed_contract_has_benefit';
+    END IF;
+
+    SELECT b.benefit_id INTO missing_parent_id FROM contract_benefit b
+    WHERE NOT EXISTS (SELECT FROM contract_premium p WHERE p.benefit_id = b.benefit_id)
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'R070: benefit % requires a premium', missing_parent_id
+            USING ERRCODE = '23514', CONSTRAINT = 'benefit_has_premium';
+    END IF;
+
+    SELECT p.payment_id, e.associate_id <> m.associate_id AS wrong_associate INTO bad_payment
+    FROM commission_beneficiary_payment p
+    JOIN commission_beneficiary e USING (beneficiary_id)
+    JOIN commission_allocation a USING (commission_allocation_id)
+    JOIN manager_contract m USING (manager_contract_id)
+    WHERE e.associate_id <> m.associate_id
+       OR NOT (daterange(e.start_date, e.end_date, '[)') @> p.payment_date)
+    ORDER BY p.payment_id LIMIT 1;
+    IF FOUND THEN
+        IF bad_payment.wrong_associate THEN
+            RAISE EXCEPTION 'R130/R131: payment % concerns two different associates', bad_payment.payment_id
+                USING ERRCODE = '23514', CONSTRAINT = 'beneficiary_payment_associate';
+        END IF;
+        RAISE EXCEPTION 'R130: payment % falls outside its entitlement period', bad_payment.payment_id
+            USING ERRCODE = '23514', CONSTRAINT = 'beneficiary_payment_period';
+    END IF;
+    RETURN NULL;
+END $$;
+
+CREATE CONSTRAINT TRIGGER coverage_and_payout_valid
+AFTER UPDATE OF coverage_payout_revision ON production_check_guard DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION check_coverage_and_payouts();
+
+CREATE TRIGGER contract_coverage_changed AFTER INSERT OR UPDATE OF status, contract_id ON contract
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_coverage_payout_check();
+CREATE TRIGGER benefit_coverage_changed AFTER INSERT OR UPDATE OF contract_id, benefit_id OR DELETE OR TRUNCATE ON contract_benefit
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_coverage_payout_check();
+CREATE TRIGGER premium_coverage_changed AFTER INSERT OR UPDATE OF benefit_id OR DELETE OR TRUNCATE ON contract_premium
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_coverage_payout_check();
+
+CREATE TRIGGER beneficiary_payment_changed AFTER INSERT OR UPDATE OF beneficiary_id, commission_allocation_id, payment_date ON commission_beneficiary_payment
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_coverage_payout_check();
+CREATE TRIGGER entitlement_scope_changed AFTER UPDATE OF associate_id, start_date, end_date ON commission_beneficiary
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_coverage_payout_check();
+CREATE TRIGGER allocation_recipient_changed AFTER UPDATE OF manager_contract_id ON commission_allocation
+FOR EACH STATEMENT EXECUTE FUNCTION schedule_coverage_payout_check();
+-- manager_contract.associate_id is immutable for an existing version.

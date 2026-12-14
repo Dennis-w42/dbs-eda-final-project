@@ -1,0 +1,68 @@
+{
+  "provider": "Google Drive",
+  "observed_utc": "2026-11-19 11:42:37 UTC",
+  "folder": {
+    "id": "1nx4tzD5l494Nx9JDpecNiD_MM84af9PF",
+    "name": "wang_chai_p2_su26 \u2013 lake verification v6",
+    "url": "https://drive.google.com/drive/folders/1nx4tzD5l494Nx9JDpecNiD_MM84af9PF",
+    "shared": false
+  },
+  "files": [
+    {
+      "archive_path": "lake/raw/nhanes_2021_2023/BPQ_L.XPT",
+      "id": "1ShW-PcBtJbSbpolsKJkGrA-oezHZ5WUz",
+      "name": "BPQ_L.XPT",
+      "parent_id": "1nx4tzD5l494Nx9JDpecNiD_MM84af9PF",
+      "mime_type": "application/octet-stream",
+      "bytes": 409680,
+      "modified_utc": "2026-11-19T11:41:29.096Z",
+      "web_view_link": "https://drive.google.com/file/d/1ShW-PcBtJbSbpolsKJkGrA-oezHZ5WUz/view?usp=drivesdk",
+      "download_sha256": "0acde3af0526c375942fe0735e3bf69a0422bcbc606f98a478209d2f47baa4b5"
+    },
+    {
+      "archive_path": "lake/raw/nhanes_2021_2023/DIQ_L.XPT",
+      "id": "14B97qxcPBVZXwpt_iK9ZW_cHUGG_-9rf",
+      "name": "DIQ_L.XPT",
+      "parent_id": "1nx4tzD5l494Nx9JDpecNiD_MM84af9PF",
+      "mime_type": "application/octet-stream",
+      "bytes": 847600,
+      "modified_utc": "2026-11-19T11:41:21.743Z",
+      "web_view_link": "https://drive.google.com/file/d/14B97qxcPBVZXwpt_iK9ZW_cHUGG_-9rf/view?usp=drivesdk",
+      "download_sha256": "9535a023673ae869afae19d842d8679e06f6a464606ac15900686b41ef05090f"
+    },
+    {
+      "archive_path": "lake/raw/nhanes_2021_2023/DEMO_L.XPT",
+      "id": "1FFqVRPHFOkd3_-izcXe6Swg4UuOkoh60",
+      "name": "DEMO_L.XPT",
+      "parent_id": "1nx4tzD5l494Nx9JDpecNiD_MM84af9PF",
+      "mime_type": "application/octet-stream",
+      "bytes": 2582160,
+      "modified_utc": "2026-11-19T11:41:17.848Z",
+      "web_view_link": "https://drive.google.com/file/d/1FFqVRPHFOkd3_-izcXe6Swg4UuOkoh60/view?usp=drivesdk",
+      "download_sha256": "ca4374a158b493b8b0163e1388da21d57a18d1b9cecff2aa4e2fa2bec494fe23"
+    },
+    {
+      "archive_path": "lake/raw/niddk/risk_factors_type2.html",
+      "id": "1aGNUY76Clo2C9KoYNbpUlT3omxbuCjEX",
+      "name": "risk_factors_type2.html",
+      "parent_id": "1nx4tzD5l494Nx9JDpecNiD_MM84af9PF",
+      "mime_type": "text/html",
+      "bytes": 50988,
+      "modified_utc": "2026-11-19T11:41:10.167Z",
+      "web_view_link": "https://drive.google.com/file/d/1aGNUY76Clo2C9KoYNbpUlT3omxbuCjEX/view?usp=drivesdk",
+      "download_sha256": "88c563c51c19a676d9845deaf7f3bf86ebc4df8346dfa01a9681dc5aaf6cd6ba"
+    },
+    {
+      "archive_path": "lake/manifest.json",
+      "id": "1D0F6sZVVqu93q7QPVwEl-wuy9WiNLfNz",
+      "name": "manifest.json",
+      "parent_id": "1nx4tzD5l494Nx9JDpecNiD_MM84af9PF",
+      "mime_type": "application/json",
+      "bytes": 11636,
+      "modified_utc": "2026-11-19T11:41:05.646Z",
+      "web_view_link": "https://drive.google.com/file/d/1D0F6sZVVqu93q7QPVwEl-wuy9WiNLfNz/view?usp=drivesdk",
+      "download_sha256": "4ffa619b770fa3303b79fee55e576c4c8e85c36417baca75623b88e07b6876aa"
+    }
+  ],
+  "verification_method": "Authenticated Drive folder listing and file metadata, followed by downloading each file from Drive and comparing the complete bytes against the indicated archive file. download_sha256 was computed from the downloaded bytes."
+}
